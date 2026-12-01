@@ -53,6 +53,7 @@
  */
 
 #include <source2mod/api>
+#include <customhudmanager>
 
 // Generated from plugin-metadata.json by tools/version_gen.py.
 #include "version_gen"
@@ -158,6 +159,12 @@ ArrayList g_NominationOwners;
 
 // The running vote: its menu, the maps on it, why it runs, its end timer.
 CenterHtmlMenu g_VoteMenu;
+CustomHudMenu g_VoteHudMenu;
+CustomHudMenu g_NomHudMenu[MAX_PLAYERS];
+bool g_HudLoaded;
+int g_VoteSecondsLeft;
+Source2ModTimer g_VoteTickTimer;
+bool g_VoteTickRunning;
 ArrayList g_VoteMaps;
 VoteReason g_VoteReason;
 Source2ModTimer g_VoteTimer;
@@ -201,7 +208,89 @@ public void OnPluginStart()
 	// changes; the map start resets what it looks at.
 	Source2ModScheduler.AddTimer(1.0, Timer_Check, 0, TIMER_FLAG_REPEAT);
 
+	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
 	ResetForMap();
+}
+
+public void OnPluginEnd()
+{
+	EndVoteMenu();
+	for (int i = 0; i < MAX_PLAYERS; i++)
+		CloseNomHudMenu(i);
+}
+
+public void OnLibraryAdded(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+		g_HudLoaded = true;
+}
+
+public void OnLibraryRemoved(const char[] name)
+{
+	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
+		g_HudLoaded = false;
+		g_VoteHudMenu = null;
+		for (int i = 0; i < MAX_PLAYERS; i++)
+			g_NomHudMenu[i] = null;
+	}
+}
+
+bool HasHud()
+{
+	return g_HudLoaded && CustomHud.IsAvailable();
+}
+
+void CloseNomHudMenu(int slot)
+{
+	if (slot >= 0 && slot < MAX_PLAYERS && g_NomHudMenu[slot] != null)
+	{
+		delete g_NomHudMenu[slot];
+		g_NomHudMenu[slot] = null;
+	}
+}
+
+void HideVoteTimerAll()
+{
+	if (!HasHud())
+		return;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		if (IsVoter(i))
+			CustomHud.HideTimer(CPlayerSlot(i));
+}
+
+void UpdateVoteTimerAll()
+{
+	if (!HasHud())
+		return;
+	int voters, voted;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+	{
+		if (!IsVoter(i))
+			continue;
+		voters++;
+		if (g_Players[i].occupied && g_Players[i].vote != NO_VOTE)
+			voted++;
+	}
+	char timeStr[16], subStr[32];
+	Source2ModApi.Format(timeStr, sizeof(timeStr), "0:%02d", g_VoteSecondsLeft > 0 ? g_VoteSecondsLeft : 0);
+	Source2ModApi.Format(subStr, sizeof(subStr), "%d / %d VOTED", voted, voters);
+	HudColor color = g_VoteSecondsLeft <= 5 ? HudColor_Red : HudColor_Gold;
+	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		if (IsVoter(i))
+			CustomHud.ShowTimer(CPlayerSlot(i), "MAP VOTE", timeStr, subStr, color);
+}
+
+public void Timer_VoteTick(any data)
+{
+	if (!g_VoteInProgress)
+	{
+		g_VoteTickRunning = false;
+		return;
+	}
+	g_VoteSecondsLeft--;
+	if (g_VoteSecondsLeft > 0)
+		UpdateVoteTimerAll();
 }
 
 void RegisterConfig()
@@ -611,30 +700,68 @@ bool StartVote(VoteReason reason)
 	// One menu for everyone, its texts in the server's language. Options can
 	// only be picked, not rewritten per player; the chat lines are each
 	// player's own.
-	char text[PLATFORM_MAX_PATH];
+	char text[PLATFORM_MAX_PATH], label[PLATFORM_MAX_PATH + 24];
 	Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Vote Title");
-	g_VoteMenu = new CenterHtmlMenu(text);
-	g_VoteMenu.ExitButton = true;
-	g_VoteMenu.PostSelect = PostSelect_Close;
-	g_VoteMenu.Timeout = g_Settings.voteDuration;
-	for (int i = 0; i < g_VoteMaps.Length; i++)
-	{
-		g_VoteMaps.GetString(i, map, sizeof(map));
-		g_VoteMenu.AddMenuOption(map, Menu_Vote, i);
-	}
-	// An rtv vote is about leaving: extending is not on it.
-	if (reason != Vote_Rtv && CanExtend())
-	{
-		Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Vote Extend");
-		g_VoteMenu.AddMenuOption(text, Menu_Vote, VOTE_EXTEND);
-	}
+	bool extendOption = (reason != Vote_Rtv && CanExtend());
 
-	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+	if (HasHud())
 	{
-		if (IsVoter(i))
+		g_VoteHudMenu = new CustomHudMenu(text);
+		g_VoteHudMenu.Position = HudMenu_Left;
+		g_VoteHudMenu.DimBackground = false;
+		g_VoteHudMenu.CaptureInput = false;
+		g_VoteHudMenu.CaptureWhenDead = true;
+		for (int i = 0; i < g_VoteMaps.Length; i++)
 		{
-			FindPlayer(i);
-			Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(i)), g_VoteMenu);
+			g_VoteMaps.GetString(i, map, sizeof(map));
+			bool nominated = g_Nominations.FindString(map) != -1;
+			Source2ModApi.Format(label, sizeof(label), "%s\n%s", map, nominated ? "NOMINATED" : "MAP");
+			g_VoteHudMenu.AddOption(label, HudMenu_Vote, i);
+		}
+		if (extendOption)
+		{
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Vote Extend");
+			Source2ModApi.Format(label, sizeof(label), "%s\nEXTEND", text);
+			g_VoteHudMenu.AddOption(label, HudMenu_Vote, VOTE_EXTEND);
+		}
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		{
+			if (IsVoter(i))
+			{
+				FindPlayer(i);
+				g_VoteHudMenu.Open(CPlayerSlot(i));
+			}
+		}
+		g_VoteSecondsLeft = g_Settings.voteDuration;
+		UpdateVoteTimerAll();
+		if (g_VoteTickRunning)
+			Source2ModScheduler.KillTimer(g_VoteTickTimer);
+		g_VoteTickTimer = Source2ModScheduler.AddTimer(1.0, Timer_VoteTick, 0, TIMER_FLAG_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+		g_VoteTickRunning = true;
+	}
+	else
+	{
+		g_VoteMenu = new CenterHtmlMenu(text);
+		g_VoteMenu.ExitButton = true;
+		g_VoteMenu.PostSelect = PostSelect_Close;
+		g_VoteMenu.Timeout = g_Settings.voteDuration;
+		for (int i = 0; i < g_VoteMaps.Length; i++)
+		{
+			g_VoteMaps.GetString(i, map, sizeof(map));
+			g_VoteMenu.AddMenuOption(map, Menu_Vote, i);
+		}
+		if (extendOption)
+		{
+			Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Vote Extend");
+			g_VoteMenu.AddMenuOption(text, Menu_Vote, VOTE_EXTEND);
+		}
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+		{
+			if (IsVoter(i))
+			{
+				FindPlayer(i);
+				Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(i)), g_VoteMenu);
+			}
 		}
 	}
 
@@ -642,14 +769,12 @@ bool StartVote(VoteReason reason)
 	g_VoteTimer = Source2ModScheduler.AddTimer(float(g_Settings.voteDuration), Timer_EndVote, 0, TIMER_FLAG_NO_MAPCHANGE);
 
 	static const char reasons[][] = { "end of map", "rock the vote", "admin" };
-	Source2ModApi.Log("Map vote started (%s): %d maps%s", reasons[reason], g_VoteMaps.Length, g_VoteMenu.OptionCount() > g_VoteMaps.Length ? " and Extend" : "");
+	Source2ModApi.Log("Map vote started (%s): %d maps%s", reasons[reason], g_VoteMaps.Length, extendOption ? " and Extend" : "");
 	return true;
 }
 
-public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+void RecordVoteChoice(CCSPlayerController player, any data)
 {
-	if (!g_VoteInProgress || menu != g_VoteMenu)
-		return;
 	int slot = FindPlayer(player.GetSlot());
 	if (slot == -1)
 		return;
@@ -662,6 +787,11 @@ public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int optio
 	else
 		g_VoteMaps.GetString(data, map, sizeof(map));
 	PrintTo(slot, "%t", "Voted For", map);
+	if (HasHud())
+	{
+		CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Success, "MAP VOTE", map, 3.0);
+		UpdateVoteTimerAll();
+	}
 
 	// Everyone has voted: no reason to wait for the timer.
 	int voters, voted;
@@ -675,6 +805,20 @@ public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int optio
 	}
 	if (voted >= voters)
 		Source2ModScheduler.NextFrame(Task_EndVoteNow);
+}
+
+public void HudMenu_Vote(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	if (!g_VoteInProgress || menu != g_VoteHudMenu)
+		return;
+	RecordVoteChoice(player, data);
+}
+
+public void Menu_Vote(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)
+{
+	if (!g_VoteInProgress || menu != g_VoteMenu)
+		return;
+	RecordVoteChoice(player, data);
 }
 
 public void Task_EndVoteNow(any data)
@@ -693,6 +837,17 @@ public void Timer_EndVote(any data)
 
 void EndVoteMenu()
 {
+	if (g_VoteTickRunning)
+	{
+		Source2ModScheduler.KillTimer(g_VoteTickTimer);
+		g_VoteTickRunning = false;
+	}
+	HideVoteTimerAll();
+	if (g_VoteHudMenu != null)
+	{
+		delete g_VoteHudMenu;
+		g_VoteHudMenu = null;
+	}
 	if (g_VoteMenu == null)
 		return;
 	g_VoteMenu.Close();
@@ -749,6 +904,14 @@ void FinishVote()
 	{
 		ExtendMap();
 		PrintToAll("%t", "Vote Extended", counts[winner], total);
+		if (HasHud())
+		{
+			char sub[64];
+			Source2ModApi.Format(sub, sizeof(sub), "%d / %d VOTES", counts[winner], total);
+			for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+				if (IsVoter(i))
+					CustomHud.ShowAnnounce(CPlayerSlot(i), "MAP EXTENDED", sub, 4.5, HudColor_Green);
+		}
 		Source2ModApi.Log("Map vote: extend (%d of %d votes)", counts[winner], total);
 		return;
 	}
@@ -766,6 +929,17 @@ void FinishVote()
 		PrintToAll("%t", "Vote No Votes", map);
 	else
 		PrintToAll("%t", "Vote Won", map, counts[winner], total);
+	if (HasHud())
+	{
+		char sub[PLATFORM_MAX_PATH + 32];
+		if (total > 0)
+			Source2ModApi.Format(sub, sizeof(sub), "%s (%d/%d)", map, counts[winner], total);
+		else
+			Source2ModUtils.Copy(sub, sizeof(sub), map);
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				CustomHud.ShowAnnounce(CPlayerSlot(i), "NEXT MAP", sub, 5.0, HudColor_Gold);
+	}
 	Source2ModApi.Log("Map vote: next map %s (%d of %d votes)", map, counts[winner], total);
 
 	if (g_VoteReason == Vote_Rtv)
@@ -865,7 +1039,17 @@ public void Cmd_Rtv(Source2ModCommandContext ctx, Source2ModCommandArgs args, bo
 
 	char name[128];
 	CCSPlayerController.FromSlot(CPlayerSlot(slot)).GetPlayerName(name, sizeof(name));
-	PrintToAll("%t", "Rtv Requested", name, CountRtv(), RtvNeeded(voters));
+	int rtvCount = CountRtv();
+	int rtvNeed = RtvNeeded(voters);
+	PrintToAll("%t", "Rtv Requested", name, rtvCount, rtvNeed);
+	if (HasHud())
+	{
+		char toast[192];
+		Source2ModApi.Format(toast, sizeof(toast), "%s (%d / %d)", name, rtvCount, rtvNeed);
+		for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
+			if (IsVoter(i))
+				CustomHud.ShowToast(CPlayerSlot(i), HudToast_Info, "ROCK THE VOTE", toast, 3.5);
+	}
 	CheckRtv();
 }
 
@@ -972,8 +1156,30 @@ void strcopyMap(char[] dest, const char[] source)
 
 void OpenNominateMenu(int slot)
 {
-	char text[PLATFORM_MAX_PATH], map[PLATFORM_MAX_PATH];
+	char text[PLATFORM_MAX_PATH], map[PLATFORM_MAX_PATH], label[PLATFORM_MAX_PATH + 24];
 	Source2ModTranslations.FormatPhrase(text, sizeof(text), CPlayerSlot(slot), "Nominate Title");
+	if (HasHud())
+	{
+		CloseNomHudMenu(slot);
+		CustomHudMenu menu = new CustomHudMenu(text);
+		menu.Position = HudMenu_Left;
+		menu.DimBackground = false;
+		menu.CaptureInput = false;
+		menu.CaptureWhenDead = true;
+		for (int i = 0; i < g_MapList.Length; i++)
+		{
+			g_MapList.GetString(i, map, sizeof(map));
+			bool current = IsCurrentMap(map);
+			bool recent = !current && IsRecentMap(map);
+			bool nominated = !current && !recent && g_Nominations.FindString(map) != -1;
+			bool unavailable = current || recent || nominated;
+			Source2ModApi.Format(label, sizeof(label), "%s\n%s", map, current ? "CURRENT" : (recent ? "RECENT" : (nominated ? "NOMINATED" : "NOMINATE")));
+			menu.AddOption(label, HudMenu_Nominate, i, unavailable);
+		}
+		g_NomHudMenu[slot] = menu;
+		menu.Open(CPlayerSlot(slot));
+		return;
+	}
 	CenterHtmlMenu menu = new CenterHtmlMenu(text);
 	menu.PostSelect = PostSelect_Close;
 	for (int i = 0; i < g_MapList.Length; i++)
@@ -984,6 +1190,17 @@ void OpenNominateMenu(int slot)
 	}
 	menu.OnEnd(Menu_NominateEnd);
 	Source2ModMenus.OpenCenterHtmlMenu(CCSPlayerController.FromSlot(CPlayerSlot(slot)), menu);
+}
+
+public void HudMenu_Nominate(CCSPlayerController player, CustomHudMenu menu, int option, any data)
+{
+	int slot = player.GetSlot();
+	CloseNomHudMenu(slot);
+	char map[PLATFORM_MAX_PATH];
+	if (data < 0 || data >= g_MapList.Length)
+		return;
+	g_MapList.GetString(data, map, sizeof(map));
+	Nominate(slot, map);
 }
 
 public void Menu_Nominate(CCSPlayerController player, CenterHtmlMenu menu, int option, any data)

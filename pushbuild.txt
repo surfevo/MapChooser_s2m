@@ -1,3 +1,4 @@
 # One line per release: append what changed and the CI cuts the next tag.
 First release: rock the vote, nominations, the end-of-map vote with extend, nextmap / timeleft, and mapvote / setnextmap for admins, in one Source2Mod SourcePawn plugin.
 Add optional CustomhudManager HUD map vote/nomination menus and vote timer.
+Undefine REQUIRE_PLUGIN for optional CustomHud natives and avoid calling CustomHud.IsAvailable during OnLevelInit.

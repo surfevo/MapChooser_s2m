@@ -53,7 +53,9 @@
  */
 
 #include <source2mod/api>
+#undef REQUIRE_PLUGIN
 #include <customhudmanager>
+#define REQUIRE_PLUGIN
 
 // Generated from plugin-metadata.json by tools/version_gen.py.
 #include "version_gen"
@@ -402,7 +404,7 @@ public void Source2Mod_OnLevelInit(const char[] mapName, const char[] mapEntitie
 // with it, and so do its menu, nominations and rtv votes.
 void ResetForMap()
 {
-	EndVoteMenu();
+	EndVoteMenu(false);
 	g_VoteInProgress = false;
 	g_NextMapDecided = false;
 	g_RtvPassed = false;
@@ -835,14 +837,16 @@ public void Timer_EndVote(any data)
 		FinishVote();
 }
 
-void EndVoteMenu()
+void EndVoteMenu(bool clearHud = true)
 {
+	bool wasRunning = g_VoteTickRunning || g_VoteInProgress;
 	if (g_VoteTickRunning)
 	{
 		Source2ModScheduler.KillTimer(g_VoteTickTimer);
 		g_VoteTickRunning = false;
 	}
-	HideVoteTimerAll();
+	if (clearHud && wasRunning)
+		HideVoteTimerAll();
 	if (g_VoteHudMenu != null)
 	{
 		delete g_VoteHudMenu;

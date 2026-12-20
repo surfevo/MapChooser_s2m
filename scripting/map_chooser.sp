@@ -124,6 +124,12 @@ enum struct Settings
 	ChangeTime rtvChangeTime;
 
 	bool nominationsEnabled;
+	bool hudEnabled;        // master toggle for CustomhudManager integration
+	bool hudVoteMenu;       // use Panorama HUD for end-of-map / RTV vote menu
+	bool hudNominateMenu;   // use Panorama HUD for !nominate menu
+	bool hudTimer;          // show live map vote countdown timer
+	bool hudToasts;         // show RTV / vote cast toasts
+	bool hudAnnouncements;  // show next map / extended banner
 }
 
 Settings g_Settings;
@@ -211,6 +217,7 @@ public void OnPluginStart()
 	Source2ModScheduler.AddTimer(1.0, Timer_Check, 0, TIMER_FLAG_REPEAT);
 
 	g_HudLoaded = Source2ModNatives.LibraryExists("CustomHud");
+	Source2ModApi.Log("[MapChooser] Loaded (CustomHud library=%s, hud=%s, voteMenu=%s, nomMenu=%s, timer=%s)", g_HudLoaded ? "present" : "absent", g_Settings.hudEnabled ? "enabled" : "disabled", g_Settings.hudVoteMenu ? "panorama" : "html", g_Settings.hudNominateMenu ? "panorama" : "html", g_Settings.hudTimer ? "on" : "off");
 	ResetForMap();
 }
 
@@ -224,7 +231,10 @@ public void OnPluginEnd()
 public void OnLibraryAdded(const char[] name)
 {
 	if (Source2ModUtils.Equal(name, "CustomHud"))
+	{
 		g_HudLoaded = true;
+		Source2ModApi.Log("[MapChooser] CustomHud library detected; Panorama vote/nominate menus active");
+	}
 }
 
 public void OnLibraryRemoved(const char[] name)
@@ -235,12 +245,13 @@ public void OnLibraryRemoved(const char[] name)
 		g_VoteHudMenu = null;
 		for (int i = 0; i < MAX_PLAYERS; i++)
 			g_NomHudMenu[i] = null;
+		Source2ModApi.Log("[MapChooser] CustomHud library removed; falling back to CenterHtmlMenu");
 	}
 }
 
 bool HasHud()
 {
-	return g_HudLoaded && CustomHud.IsAvailable();
+	return g_Settings.hudEnabled && g_HudLoaded && CustomHud.IsAvailable();
 }
 
 void CloseNomHudMenu(int slot)
@@ -263,7 +274,7 @@ void HideVoteTimerAll()
 
 void UpdateVoteTimerAll()
 {
-	if (!HasHud())
+	if (!HasHud() || !g_Settings.hudTimer)
 		return;
 	int voters, voted;
 	for (int i = 0; i < MaxClients && i < MAX_PLAYERS; i++)
@@ -318,6 +329,12 @@ void RegisterConfig()
 	defaults.AddString("/RockTheVote/ChangeTime", "round_end", "When the map changes once rtv passed: \"instant\", \"round_end\" or \"map_end\"");
 
 	defaults.AddBool("/Nominations/Enabled", true);
+	defaults.AddBool("/Hud/Enabled", true, "Enable optional CustomhudManager integration");
+	defaults.AddBool("/Hud/VoteMenu", true, "Use Panorama HUD for map vote menus (false: CenterHtmlMenu)");
+	defaults.AddBool("/Hud/NominateMenu", true, "Use Panorama HUD for !nominate menu (false: CenterHtmlMenu)");
+	defaults.AddBool("/Hud/Timer", true, "Show live Panorama map vote countdown timer");
+	defaults.AddBool("/Hud/Toasts", true, "Show RTV and vote cast Panorama toast cards");
+	defaults.AddBool("/Hud/Announcements", true, "Show next map / extend Panorama announcement banners");
 
 	// The handle lives as long as the plugin; OnConfig gets it on every reload.
 	defaults.Register("config", OnConfig);
@@ -357,6 +374,12 @@ public void OnConfig(Source2ModConfig config, ConfigChange reason)
 		g_Settings.rtvChangeTime = Change_RoundEnd;
 
 	g_Settings.nominationsEnabled = CfgBool(config, "/Nominations/Enabled", true);
+	g_Settings.hudEnabled = CfgBool(config, "/Hud/Enabled", true);
+	g_Settings.hudVoteMenu = CfgBool(config, "/Hud/VoteMenu", true);
+	g_Settings.hudNominateMenu = CfgBool(config, "/Hud/NominateMenu", true);
+	g_Settings.hudTimer = CfgBool(config, "/Hud/Timer", true);
+	g_Settings.hudToasts = CfgBool(config, "/Hud/Toasts", true);
+	g_Settings.hudAnnouncements = CfgBool(config, "/Hud/Announcements", true);
 
 	// A different list counts from the next vote on.
 	if (reason != ConfigChange_Loaded)
@@ -706,7 +729,7 @@ bool StartVote(VoteReason reason)
 	Source2ModTranslations.FormatPhrase(text, sizeof(text), SOURCE2MOD_LANG_SERVER, "Vote Title");
 	bool extendOption = (reason != Vote_Rtv && CanExtend());
 
-	if (HasHud())
+	if (HasHud() && g_Settings.hudVoteMenu)
 	{
 		g_VoteHudMenu = new CustomHudMenu(text);
 		g_VoteHudMenu.Position = HudMenu_Left;
@@ -791,7 +814,8 @@ void RecordVoteChoice(CCSPlayerController player, any data)
 	PrintTo(slot, "%t", "Voted For", map);
 	if (HasHud())
 	{
-		CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Success, "MAP VOTE", map, 3.0);
+		if (g_Settings.hudToasts)
+			CustomHud.ShowToast(CPlayerSlot(slot), HudToast_Success, "MAP VOTE", map, 3.0);
 		UpdateVoteTimerAll();
 	}
 
@@ -908,7 +932,7 @@ void FinishVote()
 	{
 		ExtendMap();
 		PrintToAll("%t", "Vote Extended", counts[winner], total);
-		if (HasHud())
+		if (HasHud() && g_Settings.hudAnnouncements)
 		{
 			char sub[64];
 			Source2ModApi.Format(sub, sizeof(sub), "%d / %d VOTES", counts[winner], total);
@@ -933,7 +957,7 @@ void FinishVote()
 		PrintToAll("%t", "Vote No Votes", map);
 	else
 		PrintToAll("%t", "Vote Won", map, counts[winner], total);
-	if (HasHud())
+	if (HasHud() && g_Settings.hudAnnouncements)
 	{
 		char sub[PLATFORM_MAX_PATH + 32];
 		if (total > 0)
@@ -1046,7 +1070,7 @@ public void Cmd_Rtv(Source2ModCommandContext ctx, Source2ModCommandArgs args, bo
 	int rtvCount = CountRtv();
 	int rtvNeed = RtvNeeded(voters);
 	PrintToAll("%t", "Rtv Requested", name, rtvCount, rtvNeed);
-	if (HasHud())
+	if (HasHud() && g_Settings.hudToasts)
 	{
 		char toast[192];
 		Source2ModApi.Format(toast, sizeof(toast), "%s (%d / %d)", name, rtvCount, rtvNeed);
@@ -1162,7 +1186,7 @@ void OpenNominateMenu(int slot)
 {
 	char text[PLATFORM_MAX_PATH], map[PLATFORM_MAX_PATH], label[PLATFORM_MAX_PATH + 24];
 	Source2ModTranslations.FormatPhrase(text, sizeof(text), CPlayerSlot(slot), "Nominate Title");
-	if (HasHud())
+	if (HasHud() && g_Settings.hudNominateMenu)
 	{
 		CloseNomHudMenu(slot);
 		CustomHudMenu menu = new CustomHudMenu(text);
